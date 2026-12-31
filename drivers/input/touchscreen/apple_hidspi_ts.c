@@ -72,6 +72,21 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
+/*
+ * The aftermarket InCell d221 panels are apparently assembled by someone who
+ * read the datasheet once, upside down.  They answer HBPP in SPI mode 0, never
+ * in mode 3; their firmware forgets to tell anyone that it booted; and the
+ * only way to get it to start scanning is to ask for report 0xdb.  None of
+ * that is worth auto-detecting in the common path, so keep it behind an
+ * explicit option for the people who bought one of these things.
+ */
+static bool d221_mode0;
+module_param(d221_mode0, bool, 0444);
+MODULE_PARM_DESC(d221_mode0, "d221: start in SPI mode 0 (replacement screen) and send GET_REPORT 0xdb after boot");
+static uint d221_hidspi_hz = 5000000;
+module_param(d221_hidspi_hz, uint, 0444);
+MODULE_PARM_DESC(d221_hidspi_hz, "d221: HIDSPI clock in Hz after firmware load (default 5000000)");
+
 #define HIDSPI_PAD		4
 #define HIDSPI_PKT		512
 #define HIDSPI_XFER		(HIDSPI_PAD + HIDSPI_PKT)
@@ -220,6 +235,8 @@ struct ahts_variant {
 	u32 unbooted_hz;
 	s16 min_sx, max_sx, min_sy, max_sy;
 };
+
+static const struct ahts_variant ahts_d221;
 
 struct apple_hidspi_ts {
 	struct spi_device *spi;
@@ -723,6 +740,7 @@ static int ahts_boot(struct apple_hidspi_ts *ts)
 	ktime_t t0 = ktime_get();
 	int ret, cycle, attempt = 0;
 
+	ts->spi->max_speed_hz = ts->hbpp_hz;
 	ret = request_firmware(&fw, ts->fw_name, dev);
 	if (ret)
 		return dev_err_probe(dev, ret,
@@ -934,6 +952,34 @@ static int ahts_request_surface(struct apple_hidspi_ts *ts)
 	put_unaligned_le16(10, pkt + 6);
 	h[0] = HIDSPI_MSG_GET_REPORT;
 	h[1] = SURFACE_REPORT;
+	h[3] = ts->msg_id++;
+	put_unaligned_le16(64, h + 4);
+	crc = crc16(0, h, 8);
+	put_unaligned_le16(crc, h + 8);
+	crc = crc16(0, pkt, HIDSPI_PKT - 2);
+	put_unaligned_le16(crc, pkt + HIDSPI_PKT - 2);
+	if (ts->variant->status_stage)
+		return ahts_exchange(ts, ts->tx, ts->rx, &ok);
+	ret = ahts_k1_write(ts);
+	print_hex_dump_debug("ahts get_report status rx: ", DUMP_PREFIX_NONE,
+			     16, 1, ts->rx, HIDSPI_STATUS_LEN, false);
+	return ret;
+}
+
+static int ahts_request_report(struct apple_hidspi_ts *ts, u8 report_id)
+{
+	u8 *pkt = ts->tx + HIDSPI_PAD, *h = pkt + 8;
+	bool ok;
+	u16 crc;
+	int ret;
+
+	guard(mutex)(&ts->lock);
+	ahts_clear_tx(ts);
+	pkt[0] = HIDSPI_WRITE;
+	pkt[1] = HIDSPI_DEV_TOUCH;
+	put_unaligned_le16(10, pkt + 6);
+	h[0] = HIDSPI_MSG_GET_REPORT;
+	h[1] = report_id;
 	h[3] = ts->msg_id++;
 	put_unaligned_le16(64, h + 4);
 	crc = crc16(0, h, 8);
@@ -1663,6 +1709,14 @@ static int ahts_probe(struct spi_device *spi)
 	ts->variant = v;
 	ts->hbpp_mode = v->hbpp_mode;
 	ts->hbpp_hz = spi->max_speed_hz;
+	if (d221_mode0 && v == &ahts_d221) {
+		/* Start in mode 0; do not bother with the mode 3 comedy. */
+		ts->hbpp_hz = 4000000;
+		ts->replaced = true;
+		ts->hbpp_mode = SPI_MODE_0;
+		dev_info(dev, "d221_mode0: starting replacement path in SPI mode 0 at %u Hz\n",
+			 ts->hbpp_hz);
+	}
 	ts->min_x = v->min_sx;
 	ts->max_x = v->max_sx;
 	ts->min_y = v->min_sy;
@@ -1738,6 +1792,14 @@ static int ahts_probe(struct spi_device *spi)
 	ret = ahts_boot(ts);
 	if (ret)
 		return ret;
+	if (d221_mode0 && v == &ahts_d221) {
+		ts->spi->max_speed_hz = d221_hidspi_hz;
+		ret = ahts_set_mode(ts, SPI_MODE_0);
+		if (ret)
+			return dev_err_probe(dev, ret, "d221_mode0: HIDSPI clock setup failed\n");
+		msleep(200);
+		dev_info(dev, "d221_mode0: HIDSPI reads at %u Hz\n", d221_hidspi_hz);
+	}
 	ahts_fill_idle(ts);
 
 	ts->polled = v->polled || spi->irq <= 0;
@@ -1776,8 +1838,13 @@ static int ahts_probe(struct spi_device *spi)
 			dev_warn(dev, "no boot message from the firmware\n");
 		}
 	}
-	if (ahts_request_surface(ts) ||
-	    !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500))) {
+	if (d221_mode0 && v == &ahts_d221) {
+		ret = ahts_request_report(ts, 0xdb);
+		if (ret)
+			return dev_err_probe(dev, ret, "d221_mode0: GET_REPORT 0xdb failed\n");
+		dev_info(dev, "d221_mode0: sent GET_REPORT 0xdb trigger\n");
+	} else if (ahts_request_surface(ts) ||
+		   !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500))) {
 		if (ts->max_x <= ts->min_x)
 			return dev_err_probe(dev, -ENODEV,
 					     "no surface descriptor: touchscreen left off\n");
@@ -1947,6 +2014,17 @@ static void ahts_resume_work(struct work_struct *work)
 		return;
 	}
 
+	if (d221_mode0 && ts->variant == &ahts_d221) {
+		ts->spi->max_speed_hz = d221_hidspi_hz;
+		ret = ahts_set_mode(ts, SPI_MODE_0);
+		if (ret) {
+			dev_err(dev, "d221_mode0: HIDSPI clock setup after resume failed: %d\n", ret);
+			return;
+		}
+		msleep(200);
+		dev_info(dev, "d221_mode0: HIDSPI reads at %u Hz after resume\n", d221_hidspi_hz);
+	}
+
 restart_reports:
 	if (ts->wake_pending) {
 		ts->wake_pending = false;
@@ -1973,8 +2051,14 @@ restart_reports:
 	if (replaced && !ts->polled) {
 		if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
 			dev_warn(dev, "no boot message after resume\n");
-		if (ahts_request_surface(ts))
+		if (d221_mode0 && ts->variant == &ahts_d221) {
+			if (ahts_request_report(ts, 0xdb))
+				dev_warn(dev, "d221_mode0: GET_REPORT 0xdb after resume failed\n");
+			else
+				dev_info(dev, "d221_mode0: sent GET_REPORT 0xdb after resume\n");
+		} else if (ahts_request_surface(ts)) {
 			dev_warn(dev, "surface request after resume failed\n");
+		}
 	}
 }
 
